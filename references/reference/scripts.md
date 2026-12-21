@@ -84,7 +84,13 @@ and credentials. See [token capture setup](../optional/bob-token-capture.md).
 
 ## Dashboard Renderers
 
-All renderers require `--template` and `--output`. Session renderers require
+`render_dashboards.py` publishes Work Overview, All Sessions and CWO Overview
+from one snapshot. Use `--config` and `--snapshot-file`. The
+[shared service example](../operations/automatic-name-updates.md#work-overview-all-sessions-and-cwo-overview)
+shows how to choose dashboards and set their individual options. The release
+bundle is `dashboards`.
+
+Individual renderers require `--template` and `--output`. Session renderers require
 `--snapshot-file`. CWO Overview requires at least one of `--session-snapshot-file` or `--presentation-file`; readable project/session names use the former.
 All accept `--datasource-uid` and `--watch-seconds` (1–60). Omitting the watch option
 renders once; omitting the datasource retains the import picker.
@@ -104,6 +110,6 @@ See [dashboard identities](dashboards.md) for UIDs, templates and renderer names
 | --- | --- | --- |
 | `export_dispatch_observability.py` | `--state-dir`; `--credential-file` when serving | Loopback `--host 127.0.0.1`, default `--port 9464`. Use **9465** alongside session collection. `--once` prints metrics; `--capacity-report` prints local counts. These modes are exclusive. |
 | `export_terminal_observations.py` | `--state-dir`, `--output-dir` | Exports eligible completed jobs, then exits. |
-| `build_release.py` | `--component`, `--output-dir` | Builds a content-hashed bundle. Components: `sessions`, `account`, `stable`, `beta`, `tui-beta`, `bob-beta`, `dispatch`. The `sessions` bundle supports all three source configurations. |
+| `build_release.py` | `--component`, `--output-dir` | Builds a content-hashed bundle. Components: `sessions`, `account`, `dashboards`, `stable`, `beta`, `tui-beta`, `bob-beta`, `dispatch`. The `sessions` bundle supports all three source configurations. |
 | `validate_repository.py` | None | Checks source assets and links. `--staged` checks the exact Git index before publication. |
 | `run_observed_codex.py` | `--manifest`, `--authorization-file`, `--observability-config`, `--receipt-dir` | Deprecated source-checkout launcher, excluded from release bundles and unrelated to session collection. See [Controller Metrics](../integrations/controller-metrics.md). |

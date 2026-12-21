@@ -26,7 +26,7 @@ class ReleaseBundleTests(unittest.TestCase):
             "tui-beta": ("codex-tui-beta.json", "Codex TUI · Beta"),
             "bob-beta": ("ibm-bob-beta.json", "IBM Bob · Beta"),
         }
-        self.assertEqual(set(COMPONENTS), {"sessions", "account", *templates})
+        self.assertEqual(set(COMPONENTS), {"sessions", "account", "dashboards", *templates})
         self.assertEqual(
             {p.name for p in (ROOT / "examples/observability").glob("*.json")},
             {filename for filename, _ in templates.values()},
@@ -114,6 +114,7 @@ class ReleaseBundleTests(unittest.TestCase):
             "sessions": ["collect_sessions.py", "collect_codex_sessions.py", "collect_codex_account.py"],
             "account": ["collect_sessions.py", "collect_codex_sessions.py", "collect_codex_account.py"],
             "stable": ["render_codex_sessions_dashboard.py"],
+            "dashboards": ["render_dashboards.py"],
             "beta": ["render_codex_beta_dashboard.py"],
             "tui-beta": ["render_codex_sessions_dashboard.py"],
             "bob-beta": ["render_bob_dashboard.py"],

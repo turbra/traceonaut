@@ -171,7 +171,8 @@ def write_snapshot(path, snapshot):
     temporary = Path(temporary_name)
     try:
         with os.fdopen(fd, "w") as stream:
-            json.dump(snapshot, stream, separators=(",", ":"))
+            # Encode once rather than sending each JSON token through TextIO.
+            stream.write(json.dumps(snapshot, separators=(",", ":")))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -667,7 +668,7 @@ class SessionCollector:
         """Discover every local rollout. Database paths never authorize file reads."""
         self.available = False
         roots = [self.home / "sessions", self.home / "archived_sessions"]
-        paths = []
+        paths = {}
         for root in roots:
             if not root.exists():
                 continue
@@ -676,23 +677,21 @@ class SessionCollector:
                 dirs[:] = [name for name in dirs if not (Path(directory) / name).is_symlink()]
                 for name in files:
                     if name.startswith("rollout-") and name.endswith(".jsonl"):
-                        paths.append(Path(directory) / name)
+                        path = Path(directory) / name
+                        paths[str(path.relative_to(self.home))] = path
                         if len(paths) > MAX_SESSIONS:
                             raise ValueError("session inventory capacity exceeded")
         if not (self.home / "sessions").is_dir():
             raise ValueError("session source unavailable")
-        present_paths = {str(path.relative_to(self.home)) for path in paths}
         current_by_identity = {}
         current_by_path = {}
-        for path in paths:
+        for relative, path in paths.items():
             info = path.lstat()
             if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
-                current_by_path[str(path.relative_to(self.home))] = info
-                current_by_identity.setdefault((info.st_dev, info.st_ino), []).append(
-                    (str(path.relative_to(self.home)), info)
-                )
+                current_by_path[relative] = info
+                current_by_identity.setdefault((info.st_dev, info.st_ino), []).append((relative, info))
         for row in self.db.execute("SELECT path FROM files").fetchall():
-            if row[0] not in present_paths:
+            if row[0] not in paths:
                 self.db.execute("DELETE FROM files WHERE path=?", (row[0],))
         for row in self.db.execute("SELECT * FROM command_files").fetchall():
             current_info = current_by_path.get(row["path"])
@@ -795,20 +794,32 @@ class SessionCollector:
             path = _safe_path(databases[0], owner=True)
             for session_id, metadata in _read_thread_metadata(path):
                 self._register(session_id, metadata)
-        for path in paths:
+        # Only skip the three inventory upserts when all readers already agree.
+        # Pending cursors still run independently below the inventory pass.
+        indexed = {row[0]: tuple(row)[1:] for row in self.db.execute("""
+            SELECT f.path,f.device,f.inode,f.size,f.modified FROM files f
+            JOIN command_files c USING(path,session_id,device,inode,size,modified)
+            JOIN compaction_files p USING(path,session_id,device,inode,size,modified)
+            WHERE f.offset<=f.size AND c.offset<=c.size AND p.offset<=p.size
+            AND c.complete=(c.offset=c.size AND c.skip_line=0)
+            AND p.complete=(p.offset=p.size AND p.skip_line=0)
+        """)}
+        for relative, path in paths.items():
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                 self.errors["unsafe_file"] += 1
                 self._command_source_gap("unsafe_source")
                 self._compaction_source_gap("unsafe_source")
                 self.db.execute(
-                    "DELETE FROM command_files WHERE path=?", (str(path.relative_to(self.home)),)
+                    "DELETE FROM command_files WHERE path=?", (relative,)
                 )
                 self.db.execute(
-                    "DELETE FROM compaction_files WHERE path=?", (str(path.relative_to(self.home)),)
+                    "DELETE FROM compaction_files WHERE path=?", (relative,)
                 )
                 continue
-            existing = self.db.execute("SELECT * FROM files WHERE path=?", (str(path.relative_to(self.home)),)).fetchone()
+            if indexed.get(relative) == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+                continue
+            existing = self.db.execute("SELECT * FROM files WHERE path=?", (relative,)).fetchone()
             sid = existing["session_id"] if existing else None
             replaced = existing and (existing["inode"] != info.st_ino or existing["device"] != info.st_dev or info.st_size < existing["offset"])
             if not existing or replaced:
@@ -851,8 +862,7 @@ class SessionCollector:
             self.db.execute("""INSERT INTO files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
                 session_id=excluded.session_id,device=excluded.device,inode=excluded.inode,offset=excluded.offset,size=excluded.size,
                 modified=excluded.modified,skip_line=excluded.skip_line""",
-                (str(path.relative_to(self.home)), sid, info.st_dev, info.st_ino, offset, info.st_size, info.st_mtime_ns, skip_line))
-            relative = str(path.relative_to(self.home))
+                (relative, sid, info.st_dev, info.st_ino, offset, info.st_size, info.st_mtime_ns, skip_line))
             command_file = self.db.execute(
                 "SELECT * FROM command_files WHERE path=?", (relative,)
             ).fetchone()

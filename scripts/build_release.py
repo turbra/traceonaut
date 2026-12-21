@@ -18,6 +18,19 @@ COMPONENTS = {
     # Existing account/exporter launchers share one configured scripts directory.
     "sessions": ("scripts/collect_sessions.py", "scripts/collect_codex_sessions.py", "scripts/collect_codex_account.py"),
     "account": ("scripts/collect_sessions.py", "scripts/collect_codex_sessions.py", "scripts/collect_codex_account.py"),
+    "dashboards": (
+        "scripts/render_dashboards.py",
+        "scripts/render_codex_sessions_dashboard.py",
+        "scripts/render_codex_beta_dashboard.py",
+        "scripts/render_observability_dashboard.py",
+        "scripts/traceonaut/__init__.py",
+        "scripts/traceonaut/command_details.py",
+        "scripts/traceonaut/shell_command_names.py",
+        "scripts/traceonaut/observability_presentation.py",
+        TEMPLATES + "codex-all-sessions.json",
+        TEMPLATES + "codex-work-overview-beta.json",
+        TEMPLATES + "cwo-overview.json",
+    ),
     "stable": (
         "scripts/render_codex_sessions_dashboard.py",
         TEMPLATES + "codex-all-sessions.json",

@@ -282,42 +282,26 @@ class CommandCollector:
             self.db.execute('DELETE FROM shell_runs WHERE at<?', (now - RETENTION_SECONDS,))
             self.db.execute('DELETE FROM shell_history WHERE at<?', (now - RETENTION_SECONDS,))
             self.db.execute('DELETE FROM shell_limits WHERE dropped_at<?', (now - RETENTION_SECONDS,))
-            # Apply the cap to eligible current associations, after source-time filtering.
-            eligible = [dict(r) for r in self.db.execute('SELECT * FROM shell_calls ORDER BY at DESC,id')
-                        if r['sid'] in associated and r['at'] >= max(sessions[r['sid']].get('created') or 0, associated[r['sid']]['timestamp'])]
-            # Withdrawals must reach Prometheus even when newer positive calls
-            # fill the cap. If withdrawals alone overflow, exclude the affected
-            # older interval explicitly instead of resurrecting positive history.
-            eligible.sort(key=lambda r: (not r['conflict'], -r['at'], r['id']))
-            for row in eligible[cap:]:
-                self.db.execute('INSERT INTO shell_limits VALUES(?,?) ON CONFLICT(sid) DO UPDATE SET dropped_at=max(dropped_at,excluded.dropped_at)', (row['sid'], row['at']))
-                if row['conflict']:
-                    self.db.execute("INSERT INTO shell_watermark VALUES('floor',?) ON CONFLICT(key) DO UPDATE SET at=max(at,excluded.at)", (row['at'],))
-            # Keep identity evidence beyond the exposition cap: a copied record
-            # or late conflict must not become a new invocation after eviction.
-            # The independent storage bound has an explicit history floor.
-            stored = self.db.execute('SELECT id,at,sid FROM shell_calls ORDER BY conflict DESC,at DESC,id').fetchall()
-            for row in stored[INDEX_CAP:]:
-                self.db.execute("INSERT INTO shell_watermark VALUES('floor',?) ON CONFLICT(key) DO UPDATE SET at=max(at,excluded.at)", (row['at'],))
-                self.db.execute('INSERT INTO shell_limits VALUES(?,?) ON CONFLICT(sid) DO UPDATE SET dropped_at=max(dropped_at,excluded.dropped_at)', (row['sid'], row['at']))
-                self.db.execute('DELETE FROM shell_calls WHERE id=?', (row['id'],))
+            boundaries = {sid: max(sessions[sid].get('created') or 0, r['timestamp'])
+                          for sid, r in associated.items()}
+            calls = self._retained_calls(boundaries, cap)
             # Every retained occurrence keeps its invocation fingerprint, even
             # when an old conflict takes priority over newer positive records.
             for row in self.db.execute('SELECT id,sid,at FROM shell_history').fetchall():
-                if row['sid'] not in associated or row['at'] < max(sessions[row['sid']].get('created') or 0, associated[row['sid']]['timestamp']):
+                if row['sid'] not in boundaries or row['at'] < boundaries[row['sid']]:
                     self.db.execute('DELETE FROM shell_history WHERE id=?', (row['id'],))
             self.db.execute('DELETE FROM shell_history WHERE id NOT IN (SELECT id FROM shell_history ORDER BY at DESC,id LIMIT ?)', (HISTORY_CAP,))
-            runs = self.db.execute('''SELECT id,at FROM shell_runs ORDER BY
-                EXISTS(SELECT 1 FROM shell_history WHERE id=shell_runs.id) DESC,
-                EXISTS(SELECT 1 FROM shell_calls WHERE execution_id=shell_runs.id) DESC,
-                conflict DESC,at DESC,id''').fetchall()
-            for row in runs[INDEX_CAP + (HISTORY_CAP if self.history else 0):]:
-                self.db.execute("INSERT INTO shell_watermark VALUES('floor',?) ON CONFLICT(key) DO UPDATE SET at=max(at,excluded.at)", (row['at'],))
-                self.db.execute('DELETE FROM shell_runs WHERE id=?', (row['id'],))
+            run_cap = INDEX_CAP + (HISTORY_CAP if self.history else 0)
+            if self.db.execute('SELECT count(*) FROM shell_runs').fetchone()[0] > run_cap:
+                excess = self.db.execute('''SELECT id,at FROM shell_runs ORDER BY
+                    EXISTS(SELECT 1 FROM shell_history WHERE id=shell_runs.id) DESC,
+                    EXISTS(SELECT 1 FROM shell_calls WHERE execution_id=shell_runs.id) DESC,
+                    conflict DESC,at DESC,id LIMIT -1 OFFSET ?''', (run_cap,)).fetchall()
+                self._advance_floor(max(r['at'] for r in excess))
+                self.db.executemany('DELETE FROM shell_runs WHERE id=?', ((r['id'],) for r in excess))
             for row in self.db.execute('SELECT sid FROM shell_limits WHERE dropped_at>=?', (now - RETENTION_SECONDS,)):
                 if row[0] in associated:
                     bad_sessions.add(row[0]); limited = True
-        calls = eligible[:cap]
         for row in calls:
             if row['conflict']:
                 bad_sessions.add(row['sid'])
@@ -328,7 +312,7 @@ class CommandCollector:
         history = []
         if self.history:
             for row in self.db.execute('SELECT h.*,r.conflict FROM shell_history h JOIN shell_runs r ON r.id=h.id ORDER BY h.at DESC,h.id'):
-                if row['sid'] in associated and row['at'] >= max(sessions[row['sid']].get('created') or 0, associated[row['sid']]['timestamp']):
+                if row['sid'] in boundaries and row['at'] >= boundaries[row['sid']]:
                     history.append({**dict(row), 'project_id': associated[row['sid']]['project_id'],
                                     'session_name': safe_text(sessions[row['sid']].get('title'), 256) or '',
                                     'project_name': safe_text(sessions[row['sid']].get('project_name'), 256) or '',
@@ -345,6 +329,40 @@ class CommandCollector:
                              for sid, row in sorted(associated.items())],
                 'calls': [{**row, 'project_id': associated[row['sid']]['project_id'],
                            'timestamp': 0 if row['conflict'] else row['at']} for row in calls]}
+
+
+    def _advance_floor(self, at):
+        self.db.execute("""INSERT INTO shell_watermark VALUES('floor',?)
+            ON CONFLICT(key) DO UPDATE SET at=max(at,excluded.at)""", (at,))
+
+    def _retained_calls(self, boundaries, cap):
+        # Withdrawals take priority over newer positive observations. The storage
+        # cap counts every call, whereas only eligible calls count toward export.
+        calls, dropped, evicted = [], {}, []
+        floor = 0
+        rows = self.db.execute('SELECT * FROM shell_calls ORDER BY conflict DESC,at DESC,id')
+        for index, row in enumerate(rows):
+            sid, at = row['sid'], row['at']
+            overflow = False
+            if sid in boundaries and at >= boundaries[sid]:
+                if len(calls) < cap:
+                    calls.append(dict(row))
+                else:
+                    overflow = True
+            if index >= INDEX_CAP:
+                evicted.append((row['id'],))
+            if overflow or index >= INDEX_CAP:
+                dropped[sid] = max(dropped.get(sid, at), at)
+                if row['conflict'] or index >= INDEX_CAP:
+                    floor = max(floor, at)
+        # Only the newest omitted timestamp affects coverage for each session.
+        self.db.executemany("""INSERT INTO shell_limits VALUES(?,?)
+            ON CONFLICT(sid) DO UPDATE SET dropped_at=excluded.dropped_at
+            WHERE excluded.dropped_at > shell_limits.dropped_at""", dropped.items())
+        if floor:
+            self._advance_floor(floor)
+        self.db.executemany('DELETE FROM shell_calls WHERE id=?', evicted)
+        return calls
 
 
 def render_command_usage_metrics(snapshot):

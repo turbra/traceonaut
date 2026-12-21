@@ -17,7 +17,9 @@ import threading
 from typing import Any, Iterator
 
 from traceonaut.observability_presentation import safe_load_presentation_registry
-from render_codex_sessions_dashboard import load_snapshot, render_dashboard as render_session_names
+from render_codex_sessions_dashboard import (
+    _WatchCache, _dashboard_bytes, load_snapshot, render_dashboard as render_session_names,
+)
 
 
 DATASOURCE_PLACEHOLDER = "${DS_PROMETHEUS}"
@@ -219,11 +221,15 @@ def _matches_existing_output(path: Path, payload: bytes) -> bool:
         os.close(descriptor)
 
 
-def write_dashboard(path: Path, dashboard: dict[str, Any]) -> bool:
+def _output_mode(dashboard):
+    return 0o640 if any(p.get('id') == 413 for p in walk_panels(dashboard['panels'])) else 0o644
+
+
+def write_dashboard(path: Path, dashboard: dict[str, Any], *, _payload=None) -> bool:
     """Replace only changed content so file provisioning does not churn."""
-    payload = (json.dumps(dashboard, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    payload = _payload if _payload is not None else _dashboard_bytes(dashboard)
     path = _validated_output_path(path)
-    mode = 0o640 if any(p.get('id') == 413 for p in walk_panels(dashboard['panels'])) else 0o644
+    mode = _output_mode(dashboard)
     if _matches_existing_output(path, payload) and stat.S_IMODE(path.stat().st_mode) == mode:
         return False
     descriptor, temporary = tempfile.mkstemp(prefix=".cwo-dashboard-", suffix=".tmp", dir=path.parent)
@@ -257,15 +263,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.watch_seconds is not None:
         signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
         signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
+    cache = _WatchCache(include_command_history=True) if args.watch_seconds is not None else None
     try:
         while True:
             template = json.loads(args.template.read_text(encoding="utf-8"))
             registry = (safe_load_presentation_registry(args.presentation_file) if args.presentation_file
                         else {"version": 1, "projects": {}, "dispatches": {}})
-            session_snapshot = load_snapshot(args.session_snapshot_file, include_command_history=True) if args.session_snapshot_file else None
-            dashboard = render_dashboard(template, registry, datasource_uid=args.datasource_uid,
-                session_snapshot=session_snapshot)
-            changed = write_dashboard(args.output, dashboard)
+            session_snapshot = None
+            if args.session_snapshot_file:
+                session_snapshot = (cache.load(args.session_snapshot_file) if cache else
+                                    load_snapshot(args.session_snapshot_file, include_command_history=True))
+
+            def render():
+                return render_dashboard(template, registry, datasource_uid=args.datasource_uid,
+                                        session_snapshot=session_snapshot)
+
+            if cache:
+                changed = cache.publish(args.output, (template, registry, args.datasource_uid),
+                                        render, write_dashboard, output_mode=_output_mode)
+            else:
+                changed = write_dashboard(args.output, render())
             if changed or args.watch_seconds is None:
                 print(json.dumps({"status": "rendered", "changed": changed,
                                   "named_projects": len(registry["projects"]),

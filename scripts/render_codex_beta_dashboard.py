@@ -10,13 +10,13 @@ import os
 from pathlib import Path
 import re
 import signal
-import stat
 import sys
 import threading
 
 from render_codex_sessions_dashboard import (
     DATASOURCE_PLACEHOLDER,
     IDENTITY_PATTERN,
+    _WatchCache,
     _agent_name,
     _mapping,
     _named_variable,
@@ -25,7 +25,7 @@ from render_codex_sessions_dashboard import (
     _read_snapshot_bytes,
     _session_name,
     _uuid7_started,
-    _validated_output_path,
+    _check_dashboard_uid,
     load_snapshot,
     validate_snapshot,
     walk_panels,
@@ -91,6 +91,14 @@ def load_labels(path: Path | None) -> dict:
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("beta labels JSON invalid") from None
     return validate_labels(value)
+
+
+def _presentation_snapshot(snapshot: dict) -> dict:
+    # Activity changes the collector's row order. Keep mappings and overrides
+    # stable so Grafana only reloads when the dashboard definition changes.
+    validated = validate_snapshot(snapshot)
+    validated["sessions"].sort(key=lambda row: row["session_id"])
+    return validated
 
 
 def presentation_names(snapshot: dict, labels: dict) -> dict:
@@ -167,7 +175,7 @@ def presentation_names(snapshot: dict, labels: dict) -> dict:
 def render_dashboard(template: dict, snapshot: dict, datasource_uid=None, labels=None) -> dict:
     if template.get("uid") != BETA_UID:
         raise ValueError("beta renderer requires its separate dashboard UID")
-    snapshot = validate_snapshot(snapshot)
+    snapshot = _presentation_snapshot(snapshot)
     labels = validate_labels(labels or {"version": 1})
     names = presentation_names(snapshot, labels)
     dashboard = copy.deepcopy(template)
@@ -233,28 +241,12 @@ def render_dashboard(template: dict, snapshot: dict, datasource_uid=None, labels
     return dashboard
 
 
-def write_beta_dashboard(path: Path, dashboard: dict) -> bool:
+def write_beta_dashboard(path: Path, dashboard: dict, *, _payload=None) -> bool:
     """Refuse to replace any dashboard other than this beta."""
     if dashboard.get("uid") != BETA_UID:
         raise ValueError("unexpected beta dashboard UID")
-    path = _validated_output_path(path)
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        return write_dashboard(path, dashboard)
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_DASHBOARD_BYTES:
-            raise ValueError("existing dashboard output is invalid")
-        with os.fdopen(descriptor, "rb", closefd=False) as source:
-            data = source.read(MAX_DASHBOARD_BYTES + 1)
-        if len(data) > MAX_DASHBOARD_BYTES or json.loads(data).get("uid") != BETA_UID:
-            raise ValueError("refusing to replace another dashboard")
-    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-        raise ValueError("existing output is not a beta dashboard") from None
-    finally:
-        os.close(descriptor)
-    return write_dashboard(path, dashboard)
+    _check_dashboard_uid(path, BETA_UID, MAX_DASHBOARD_BYTES)
+    return write_dashboard(path, dashboard, _payload=_payload)
 
 
 class _RenderCache:
@@ -267,7 +259,7 @@ class _RenderCache:
     def render(self, template, snapshot, datasource_uid=None, labels=None):
         # Validate metadata on every cycle, including hits. Changed templates
         # and configuration still pass through the original renderer's checks.
-        snapshot = validate_snapshot(snapshot)
+        snapshot = _presentation_snapshot(snapshot)
         labels = validate_labels(labels or {"version": 1})
         # Encode the complete inputs, preserving ordering and JSON value types.
         # A field allowlist or dict equality could miss future fields or changes
@@ -300,13 +292,19 @@ def main(argv=None) -> int:
     if args.watch_seconds is not None:
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
-    renderer = _RenderCache().render if args.watch_seconds is not None else render_dashboard
+    cache = _WatchCache() if args.watch_seconds is not None else None
+    renderer = _RenderCache().render if cache else render_dashboard
     try:
         while True:
             template = json.loads(args.template.read_text(encoding="utf-8"))
-            snapshot = load_snapshot(args.snapshot_file)
-            rendered = renderer(template, snapshot, args.datasource_uid, load_labels(args.labels_file))
-            changed = write_beta_dashboard(args.output, rendered)
+            snapshot = cache.load(args.snapshot_file) if cache else load_snapshot(args.snapshot_file)
+            labels = load_labels(args.labels_file)
+            if cache:
+                changed = cache.publish(args.output, (template, labels, args.datasource_uid),
+                    lambda: renderer(template, snapshot, args.datasource_uid, labels),
+                    write_beta_dashboard, max_bytes=MAX_DASHBOARD_BYTES)
+            else:
+                changed = write_beta_dashboard(args.output, renderer(template, snapshot, args.datasource_uid, labels))
             if changed or args.watch_seconds is None:
                 print(json.dumps({"status": "rendered", "dashboard": BETA_UID, "changed": changed}), flush=True)
             if args.watch_seconds is None or stop.wait(args.watch_seconds):

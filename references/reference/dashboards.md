@@ -24,6 +24,8 @@ Dashboard UIDs and renderer names are stable. Session dashboards refresh every
 ### Names
 
 Session dashboards and CWO Overview use the protected Codex session snapshot.
+The [shared service](../operations/automatic-name-updates.md#work-overview-all-sessions-and-cwo-overview)
+updates names for Work Overview, All Sessions and CWO Overview in one process.
 The CWO renderer also accepts a presentation registry for custom controller
 templates. Codex TUI · Beta is an additional experimental session view.
 

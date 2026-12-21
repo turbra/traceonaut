@@ -56,6 +56,24 @@ class SessionCollectionTests(unittest.TestCase):
     def row(self):
         return next(r for r in self.collector.snapshot()["sessions"] if r["session_id"] == self.sid)
 
+    def test_unchanged_inventory_skips_upserts_but_repairs_missing_readers(self):
+        self.write(self.usage())
+        self.collector.scan()
+        db = self.collector.db
+        changes = db.total_changes
+        self.collector.sync_inventory()
+        self.assertEqual(db.total_changes, changes)
+        for table in ("command_files", "compaction_files"):
+            db.execute(f"DELETE FROM {table}")
+            self.collector.sync_inventory()
+            cursor = db.execute(f"SELECT session_id,offset,complete FROM {table}").fetchone()
+            self.assertEqual(tuple(cursor), (self.sid, 0, 0))
+            self.collector.scan()
+            self.assertEqual(db.execute(f"SELECT complete FROM {table}").fetchone()[0], 1)
+        self.write(self.usage("response-2"))
+        self.collector.scan()
+        self.assertEqual(self.row()["usage"]["total"], 60)
+
     def test_response_records_deduplicate_on_replay_restart_and_archive(self):
         record = self.usage()
         self.write(record, record)

@@ -125,11 +125,17 @@ def validate_snapshot(snapshot: dict[str, Any], *, include_command_history=False
         )
     result = {"version": 1, "sessions": normalized}
     if include_command_history:
-        from traceonaut.command_details import validate_history
-        history = snapshot.get('cwo_shell_commands', {}).get('history', snapshot.get('command_history'))
-        if history is not None:
-            result['command_history'] = validate_history(history)
+        result.update(_command_history(snapshot))
     return result
+
+
+def _command_history(snapshot):
+    from traceonaut.command_details import validate_history
+    commands = snapshot.get("cwo_shell_commands", {})
+    if not isinstance(commands, dict):
+        raise ValueError("invalid shell commands")
+    history = commands.get("history", snapshot.get("command_history"))
+    return {} if history is None else {"command_history": validate_history(history)}
 
 
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -199,13 +205,15 @@ def _read_snapshot_bytes(path: Path) -> bytes:
 
 
 def load_snapshot(path: Path, *, include_command_history=False) -> dict[str, Any]:
+    return validate_snapshot(_decode_snapshot(_read_snapshot_bytes(path)),
+                             include_command_history=include_command_history)
+
+
+def _decode_snapshot(raw):
     try:
-        value = json.loads(
-            _read_snapshot_bytes(path), object_pairs_hook=_object_without_duplicates
-        )
+        return json.loads(raw, object_pairs_hook=_object_without_duplicates)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("snapshot JSON invalid") from None
-    return validate_snapshot(value, include_command_history=include_command_history)
 
 
 def _project_name(session: dict[str, Any]) -> str:
@@ -345,6 +353,26 @@ def _validated_output_path(path: Path) -> Path:
     return normalized
 
 
+def _check_dashboard_uid(path: Path, uid: str, max_bytes: int) -> None:
+    path = _validated_output_path(path)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+            raise ValueError("existing dashboard output is invalid")
+        with os.fdopen(descriptor, "rb", closefd=False) as source:
+            data = source.read(max_bytes + 1)
+        if len(data) > max_bytes or json.loads(data).get("uid") != uid:
+            raise ValueError("refusing to replace another dashboard")
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        raise ValueError("existing output is not a dashboard") from None
+    finally:
+        os.close(descriptor)
+
+
 def _matches_existing_output(path: Path, payload: bytes) -> bool:
     flags = os.O_RDONLY | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
@@ -372,8 +400,81 @@ def _matches_existing_output(path: Path, payload: bytes) -> bool:
         os.close(descriptor)
 
 
-def write_dashboard(path: Path, dashboard: dict[str, Any]) -> bool:
-    payload = (json.dumps(dashboard, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _dashboard_bytes(dashboard):
+    return (json.dumps(dashboard, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+class _SnapshotCache:
+    """Read once per poll and share validated names across dashboard outputs."""
+
+    def __init__(self, *, include_command_history=False):
+        self.include_history = include_command_history
+        self._raw = None
+
+    def load(self, path):
+        # Reopen through the protected reader even for unchanged bytes. A
+        # same-size rewrite can preserve mtime, and permissions can change.
+        raw = _read_snapshot_bytes(path)
+        if raw != self._raw:
+            value = _decode_snapshot(raw)
+            snapshot = validate_snapshot(value)
+            history = {}
+            if self.include_history:
+                try:
+                    history = _command_history(value)
+                except (ValueError, TypeError):
+                    # Invalid command metadata must only block the CWO output.
+                    history = None
+            self.names = sorted(snapshot["sessions"], key=lambda row: row["session_id"])
+            self.snapshot, self.history, self._raw = snapshot, history, raw
+
+
+class _WatchCache:
+    """Keep the last successful publication for a single dashboard."""
+
+    def __init__(self, *, include_command_history=False):
+        self.history = include_command_history
+        self._source = None
+        self._projection = self._key = self._payload = None
+
+    def load(self, path):
+        if self._source is None:
+            self._source = _SnapshotCache(include_command_history=self.history)
+        self._source.load(path)
+        return self.use_snapshot(self._source)
+
+    def use_snapshot(self, source):
+        snapshot = source.snapshot
+        if self.history:
+            if source.history is None or not source.include_history:
+                raise ValueError("invalid command history")
+            snapshot = {**snapshot, **source.history}
+        # Grafana reads individual history rows from Prometheus. Only the
+        # enabled state and scope affect the dashboard definition.
+        history = snapshot.get("command_history", {})
+        self._projection = (source.names, history.get("enabled", False), history.get("scope"))
+        return snapshot
+
+    def publish(self, output, inputs, render, writer, *, output_mode=None, max_bytes=None):
+        # Preserve types and order in template, aliases and registry. Session
+        # identities and names compare independently of last activity order.
+        key = (self._projection, json.dumps(inputs, ensure_ascii=False, separators=(",", ":")))
+        if key == self._key and (max_bytes is None or len(self._payload) <= max_bytes):
+            path = _validated_output_path(output)
+            if _matches_existing_output(path, self._payload):
+                if output_mode is None or stat.S_IMODE(path.stat().st_mode) == self._mode:
+                    return False
+        dashboard = render()
+        payload = _dashboard_bytes(dashboard)
+        changed = writer(output, dashboard, _payload=payload)
+        self._mode = output_mode(dashboard) if output_mode else None
+        self._payload = payload
+        self._key = key
+        return changed
+
+
+def write_dashboard(path: Path, dashboard: dict[str, Any], *, _payload=None) -> bool:
+    payload = _payload if _payload is not None else _dashboard_bytes(dashboard)
     path = _validated_output_path(path)
     if _matches_existing_output(path, payload):
         return False
@@ -409,12 +510,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.watch_seconds is not None:
         signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
         signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
+    cache = _WatchCache() if args.watch_seconds is not None else None
     try:
         while True:
             template = json.loads(args.template.read_text(encoding="utf-8"))
-            snapshot = load_snapshot(args.snapshot_file)
-            rendered = render_dashboard(template, snapshot, args.datasource_uid)
-            changed = write_dashboard(args.output, rendered)
+            if cache:
+                snapshot = cache.load(args.snapshot_file)
+                changed = cache.publish(args.output, (template, args.datasource_uid),
+                    lambda: render_dashboard(template, snapshot, args.datasource_uid), write_dashboard)
+            else:
+                snapshot = load_snapshot(args.snapshot_file)
+                rendered = render_dashboard(template, snapshot, args.datasource_uid)
+                changed = write_dashboard(args.output, rendered)
             if changed or args.watch_seconds is None:
                 print(
                     json.dumps(

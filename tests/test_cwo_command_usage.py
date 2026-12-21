@@ -46,6 +46,46 @@ class CommandTests(unittest.TestCase):
     def scan(self, snapshot=None, **kw):
         return self.commands.scan(self.f.collector.db, snapshot or self.snapshot(), now=self.f.now, **kw)
 
+    def test_export_and_storage_boundaries_retain_newest_coverage_evidence(self):
+        db, sid = self.commands.db, self.f.sid
+        previous = 0
+        for count in (9999, 10000, 10001, 99999, 100000, 100001):
+            with self.subTest(count=count):
+                db.executemany(
+                    "INSERT INTO shell_calls(id,sid,at,command,conflict,execution_id,action) "
+                    "VALUES(?,?,?,'git',0,?,'git status')",
+                    ((f'{i:064x}', sid, i, f'{i:064x}') for i in range(previous + 1, count + 1)),
+                )
+                previous = count
+                calls = self.commands._retained_calls({sid: 0}, 10000)
+                expected = list(range(count, max(count - 10000, 0), -1))
+                self.assertEqual([row['at'] for row in calls], expected)
+                self.assertEqual(db.execute('SELECT count(*) FROM shell_calls').fetchone()[0],
+                                 min(count, 100000))
+                self.assertEqual(db.execute('SELECT max(dropped_at) FROM shell_limits').fetchone()[0],
+                                 count - 10000 if count > 10000 else None)
+                self.assertEqual(db.execute("SELECT max(at) FROM shell_watermark WHERE key='floor'").fetchone()[0],
+                                 1 if count > 100000 else None)
+        writes = db.total_changes
+        self.assertEqual(self.commands._retained_calls({sid: 0}, 10000), calls)
+        self.assertEqual(db.total_changes, writes)
+
+    def test_history_and_network_boundaries_are_independent_of_export(self):
+        self.commands = CommandCollector(self.cwo, history=True)
+        previous = 0
+        for count in (999, 1000, 1001):
+            self.f.write(*(self.event(str(i), at=self.f.now - (1000 - i) / 100,
+                                     command=['curl', 'https://example.com'])
+                           for i in range(previous, count)))
+            previous = count
+            result = self.scan()
+            expected = min(count, 1000)
+            self.assertEqual(len(result['calls']), count)
+            self.assertEqual(len(result['history']['rows']), expected)
+            self.assertEqual(render_command_usage_metrics(result).count(
+                b'\ncwo_codex_cwo_shell_network_info{'), expected)
+            self.assertEqual(self.scan()['history'], result['history'])
+
     def test_independent_inventory_repeated_names_wrappers_and_raw_calls(self):
         events = [self.event(), self.event(), self.event('curl', 'curl'),
                   self.event('sequence', command=['bash', '-lc', 'git status; git diff | head']),

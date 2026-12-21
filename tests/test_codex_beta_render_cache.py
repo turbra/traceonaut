@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -65,12 +66,32 @@ class RenderCacheTests(unittest.TestCase):
             self.assertEqual(render.call_count, before)
             self.assertNotIn("PRIVATE NOT RENDERED", encoded(result).decode())
 
-    def test_order_template_labels_datasource_and_json_types_are_in_key(self):
+    def test_activity_order_does_not_rewrite_work_overview(self):
+        draft = json.loads((ROOT / "examples/observability/codex-work-overview-beta.json").read_text())
+        source = snapshot()
+        cache = beta._RenderCache()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "beta.json"
+            first = cache.render(draft, source)
+            self.assertTrue(beta.write_beta_dashboard(path, first))
+            expected = path.read_bytes()
+            for order in permutations(source["sessions"]):
+                reordered = {**source, "sessions": list(order)}
+                self.assertEqual(encoded(beta.render_dashboard(draft, reordered)), expected)
+                self.assertEqual(reordered["sessions"], list(order))
+                rendered = cache.render(draft, reordered)
+                self.assertIs(rendered, first)
+                self.assertFalse(beta.write_beta_dashboard(path, rendered))
+
+            source["sessions"][0]["title"] = "Renamed work"
+            self.assertTrue(beta.write_beta_dashboard(path, cache.render(draft, source)))
+            self.assertIn("Renamed work", path.read_text())
+
+    def test_template_order_labels_datasource_and_json_types_are_in_key(self):
         original = beta.render_dashboard
         variants = []
         source = snapshot()
         variants.append((template(), source, None, None))
-        variants.append((template(), {**source, "sessions": source["sessions"][::-1]}, None, None))
         variants.append(({**template(), "title": "Updated"}, source, None, None))
         variants.append((template(), source, None, {"version": 1, "sessions": {"parent": "Alias"}}))
         variants.append((template(), source, "prometheus", None))
